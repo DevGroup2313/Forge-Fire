@@ -47,7 +47,11 @@ public class MainActivity extends Activity {
     // window.CarpeNative.saveFile, which opens the system Save dialog here and
     // writes the chosen file itself. The Save dialog needs no storage permission.
     private static final int SAVE_FILE_REQUEST = 4712;
-    private String pendingSaveB64;
+    // 642: the saves waiting their turn ({name, mime, base64}); the first is the one whose dialog is open.
+    // A single pending file was overwritten when the page saved several at once (Fabrica's five install
+    // packages, the Editor's six), so every dialog wrote the last file's bytes under its own name.
+    private final java.util.ArrayDeque<String[]> saves = new java.util.ArrayDeque<>();
+    private boolean saveOpen;
 
     // THE MICROPHONE, ASKED FOR PROPERLY (build 1044). Granting the page's
     // request is not enough on Android 6 and later: the app itself must hold
@@ -62,6 +66,16 @@ public class MainActivity extends Activity {
     // 9s58: the longest the page waits for the clipboard (see CarpeBridge.readClipboard).
     private static final long CLIPBOARD_WAIT_MS = 1000;
 
+    // 647 (security audit, 25 October 2026): the Forge's own address, the one permission a page may be
+    // granted, and the key a clipboard read must carry (made anew each time the screen is made).
+    private static final String OWN_HOST = "appassets.androidplatform.net";
+    private static final String[] MIC_ONLY = new String[]{ PermissionRequest.RESOURCE_AUDIO_CAPTURE };
+    private final String clipToken = java.util.UUID.randomUUID().toString();
+
+    private static boolean ownOrigin(Uri u) {
+        return u != null && "https".equalsIgnoreCase(u.getScheme()) && OWN_HOST.equalsIgnoreCase(u.getHost());
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -70,13 +84,14 @@ public class MainActivity extends Activity {
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
-        s.setAllowFileAccess(true);
-        // A floating window is an iframe pointing at this same file, so the
-        // WebView must let a file:// page load a file:// subframe. Without
-        // these the floating windows stay blank on some WebView versions.
+        // 647 (security audit, 25 October 2026): the page is served from the app's own address
+        // (https://appassets.androidplatform.net, below), never opened as a file, so no page in this
+        // view is given the device's files.
+        s.setAllowFileAccess(false);
+        s.setAllowContentAccess(false);
         try {
-            s.setAllowFileAccessFromFileURLs(true);
-            s.setAllowUniversalAccessFromFileURLs(true);
+            s.setAllowFileAccessFromFileURLs(false);
+            s.setAllowUniversalAccessFromFileURLs(false);
         } catch (Throwable ignored) {
         }
         s.setMediaPlaybackRequiresUserGesture(false);
@@ -93,6 +108,9 @@ public class MainActivity extends Activity {
                         for (String r : request.getResources()) {
                             if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) wantsMic = true;
                         }
+                        // 647: the microphone, and nothing else, and only for the Forge's own page and
+                        // its own apps (a page shown apart, or any other address, is refused)
+                        if (!wantsMic || !ownOrigin(request.getOrigin())) { try { request.deny(); } catch (Exception e) {} return; }
                         if (wantsMic && Build.VERSION.SDK_INT >= 23
                                 && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                             if (pendingMic != null) { try { pendingMic.deny(); } catch (Exception e) {} }
@@ -100,7 +118,7 @@ public class MainActivity extends Activity {
                             requestPermissions(new String[]{ Manifest.permission.RECORD_AUDIO }, MIC_REQUEST);
                             return;
                         }
-                        request.grant(request.getResources());
+                        request.grant(MIC_ONLY);
                     }
                 });
             }
@@ -138,9 +156,96 @@ public class MainActivity extends Activity {
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 return loader.shouldInterceptRequest(request.getUrl());
             }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                pageFinishedAt = android.os.SystemClock.uptimeMillis();
+                // 647: the key the Forge's own page gives with a clipboard read, put into the main frame only
+                // (evaluateJavascript runs there), so a frame inside it cannot read the clipboard
+                if (url != null && ownOrigin(Uri.parse(url))) {
+                    try { view.evaluateJavascript("window.__cnTok=" + JSONObject.quote(clipToken) + ";", null); } catch (Exception ignored) { }
+                }
+            }
+
+            // 647: a link to another address opens in the device's browser, never in place of the Forge (the
+            // Forge's bridge, CarpeNative, is given to every page this view shows)
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                Uri u = request.getUrl();
+                String sc = u == null || u.getScheme() == null ? "" : u.getScheme().toLowerCase(java.util.Locale.ROOT);
+                if (sc.equals("blob") || sc.equals("data") || sc.equals("about") || sc.equals("javascript")) return sc.equals("javascript");
+                if (ownOrigin(u)) return false;
+                if (request.isForMainFrame() || !(sc.equals("http") || sc.equals("https"))) {
+                    if (sc.equals("http") || sc.equals("https") || sc.equals("mailto") || sc.equals("tel")) {
+                        try { startActivity(new Intent(Intent.ACTION_VIEW, u).addCategory(Intent.CATEGORY_BROWSABLE)); } catch (Exception ignored) { }
+                    }
+                    return true;
+                }
+                return false;
+            }
+
+            /* PASS 643 (20 October 2026): the page's own process ended (Android reclaims its memory, or the owner chose
+               Start again below). The view that held it cannot be used again, so the screen is made anew with a fresh
+               view; the page's work is in its own storage and comes back with it. Without this the whole app closed. */
+            @Override
+            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                if (stuckAsk != null) { try { stuckAsk.dismiss(); } catch (Exception ignored) { } stuckAsk = null; }
+                try { ((android.view.ViewGroup) view.getParent()).removeView(view); } catch (Exception ignored) { }
+                try { view.destroy(); } catch (Exception ignored) { }
+                if (view == web) web = null;
+                recreate();
+                return true;
+            }
         });
+        /* PASS 643: the owner's words (20 October 2026): "I want a refresh button added to Ingenium and the Forge, that
+           refreshed the app if it glitches or freezes." The page's own Refresh key cannot be pressed while the page is
+           frozen, so Android's own word that the page has stopped answering (Android 10 and later) brings a question:
+           wait, or start again. It is never asked while the page is still being read the first time. */
+        if (Build.VERSION.SDK_INT >= 29) {
+            web.setWebViewRenderProcessClient(new android.webkit.WebViewRenderProcessClient() {
+                @Override
+                public void onRenderProcessUnresponsive(WebView view, android.webkit.WebViewRenderProcess renderer) {
+                    if (pageFinishedAt == 0 || android.os.SystemClock.uptimeMillis() - pageFinishedAt < 10000) return;
+                    if (stuckAsk != null && stuckAsk.isShowing()) return;
+                    if (stuckWaitUntil > android.os.SystemClock.uptimeMillis()) return;
+                    askStuck(renderer);
+                }
+
+                @Override
+                public void onRenderProcessResponsive(WebView view, android.webkit.WebViewRenderProcess renderer) {
+                    if (stuckAsk != null) { try { stuckAsk.dismiss(); } catch (Exception ignored) { } stuckAsk = null; }
+                }
+            });
+        }
         web.loadUrl("https://appassets.androidplatform.net/assets/the_forge.html");
         setContentView(web);
+    }
+
+    /* PASS 643: the question, when the page has stopped answering */
+    private long pageFinishedAt, stuckWaitUntil;
+    private android.app.AlertDialog stuckAsk;
+
+    @android.annotation.TargetApi(29)
+    private void askStuck(final android.webkit.WebViewRenderProcess renderer) {
+        if (isFinishing()) return;
+        stuckAsk = new android.app.AlertDialog.Builder(this)
+                .setTitle("The Forge is not answering")
+                .setMessage("The page has stopped answering for a while. It may still be painting something large. "
+                        + "You can wait, or start the Forge again; your saved work stays where it is.")
+                .setNegativeButton("Wait", (d, w) -> {
+                    stuckAsk = null;
+                    stuckWaitUntil = android.os.SystemClock.uptimeMillis() + 30000;
+                })
+                .setPositiveButton("Start again", (d, w) -> {
+                    stuckAsk = null;
+                    boolean ended = false;
+                    try { ended = renderer != null && renderer.terminate(); } catch (Exception ignored) { }
+                    // ended: onRenderProcessGone makes the screen anew; otherwise it is made anew here
+                    if (!ended) recreate();
+                })
+                .setCancelable(false)
+                .create();
+        stuckAsk.show();
     }
 
     // Exposed to the page as window.CarpeNative. The page calls saveFile when the
@@ -151,28 +256,12 @@ public class MainActivity extends Activity {
     public class CarpeBridge {
         @JavascriptInterface
         public boolean saveFile(final String name, final String mime, final String b64) {
-            try {
-                pendingSaveB64 = b64;
-                final String type = (mime == null || mime.length() == 0) ? "application/octet-stream" : mime;
-                final String fname = (name == null || name.length() == 0) ? "the-forge-backup.json" : name;
-                runOnUiThread(new Runnable() {
-                    @Override public void run() {
-                        try {
-                            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-                            intent.addCategory(Intent.CATEGORY_OPENABLE);
-                            intent.setType(type);
-                            intent.putExtra(Intent.EXTRA_TITLE, fname);
-                            startActivityForResult(intent, SAVE_FILE_REQUEST);
-                        } catch (Exception e) {
-                            pendingSaveB64 = null;
-                        }
-                    }
-                });
-                return true;
-            } catch (Exception e) {
-                pendingSaveB64 = null;
-                return false;
-            }
+            if (b64 == null) return false;
+            final String type = (mime == null || mime.length() == 0) ? "application/octet-stream" : mime;
+            final String fname = (name == null || name.length() == 0) ? "the-forge-backup.json" : name;
+            synchronized (saves) { saves.add(new String[]{ fname, type, b64 }); }
+            runOnUiThread(new Runnable() { @Override public void run() { nextSave(); } });
+            return true;
         }
 
         // 9s58: THE CLIPBOARD, for the page's own menu (Paste, Paste as plain
@@ -186,8 +275,16 @@ public class MainActivity extends Activity {
         // never held longer. The answer is null (read) or false (write) when it
         // could not be done in that time or Android refused: the page then tries
         // its next way.
+        // 647: only with the key the Forge's own page holds (a frame inside it, or a page shown apart, has
+        // no key, and reads nothing); without one the page tries its next way
         @JavascriptInterface
         public String readClipboard() {
+            return null;
+        }
+
+        @JavascriptInterface
+        public String readClipboard(final String key) {
+            if (key == null || !clipToken.equals(key)) return null;
             final String[] answer = new String[1];
             if (!onUiThread(new Runnable() {
                 @Override public void run() { answer[0] = readClipboardNow(); }
@@ -195,8 +292,16 @@ public class MainActivity extends Activity {
             return answer[0];
         }
 
+        // 648 (second review): writing, like reading, only with the key the Forge's own page holds; a frame
+        // inside it, or a page shown apart, cannot overwrite the clipboard
         @JavascriptInterface
         public boolean writeClipboard(final String text, final String html) {
+            return false;
+        }
+
+        @JavascriptInterface
+        public boolean writeClipboard(final String text, final String html, final String key) {
+            if (key == null || !clipToken.equals(key)) return false;
             final boolean[] answer = new boolean[1];
             if (!onUiThread(new Runnable() {
                 @Override public void run() { answer[0] = writeClipboardNow(text, html); }
@@ -208,7 +313,7 @@ public class MainActivity extends Activity {
         // so writeClipboard(text) alone needs this one.
         @JavascriptInterface
         public boolean writeClipboard(final String text) {
-            return writeClipboard(text, null);
+            return false;
         }
     }
 
@@ -294,8 +399,11 @@ public class MainActivity extends Activity {
         if (requestCode == SAVE_FILE_REQUEST) {
             OutputStream os = null;
             try {
-                if (resultCode == RESULT_OK && data != null && data.getData() != null && pendingSaveB64 != null) {
-                    byte[] bytes = Base64.decode(pendingSaveB64, Base64.DEFAULT);
+                String[] s;
+                synchronized (saves) { s = saves.pollFirst(); saveOpen = false; }
+                String b64 = s == null ? null : s[2];
+                if (resultCode == RESULT_OK && data != null && data.getData() != null && b64 != null) {
+                    byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
                     os = getContentResolver().openOutputStream(data.getData());
                     if (os != null) { os.write(bytes); os.flush(); }
                 }
@@ -304,11 +412,31 @@ public class MainActivity extends Activity {
                 // person can still use Copy to move the backup instead.
             } finally {
                 try { if (os != null) os.close(); } catch (Exception e) {}
-                pendingSaveB64 = null;
+                nextSave();
             }
             return;
         }
         super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    // 642: on the UI thread, the Save dialog for the first file waiting, when none is open
+    private void nextSave() {
+        String[] s;
+        synchronized (saves) {
+            if (saveOpen || saves.isEmpty()) return;
+            saveOpen = true;
+            s = saves.peekFirst();
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType(s[1]);
+            intent.putExtra(Intent.EXTRA_TITLE, s[0]);
+            startActivityForResult(intent, SAVE_FILE_REQUEST);
+        } catch (Exception e) {
+            synchronized (saves) { saves.pollFirst(); saveOpen = false; }
+            nextSave();
+        }
     }
 
     @Override
@@ -318,7 +446,7 @@ public class MainActivity extends Activity {
             pendingMic = null;
             if (req == null) return;
             boolean ok = grantResults != null && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-            try { if (ok) req.grant(req.getResources()); else req.deny(); } catch (Exception e) {}
+            try { if (ok) req.grant(MIC_ONLY); else req.deny(); } catch (Exception e) {}
             return;
         }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
