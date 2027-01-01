@@ -120,6 +120,10 @@ jobs:
         run: |
           cd "$PROJ"
           set -o pipefail
+          # 678: the apps the Forge carries are beside the page in assets/the_forge_parts, in pieces where long (forge_parts.py);
+          # each is made whole there, every piece checked by its length and fingerprint, and the app serves them from its assets
+          python3 forge_parts.py whole app/src/main/assets/the_forge_parts
+          python3 forge_parts.py check app/src/main/assets/the_forge.html app/src/main/assets/the_forge_parts
           gradle --no-daemon :app:assembleRelease 2>&1 | tee "$RUNNER_TEMP/build-log.txt"
           # 647: signed again through the lineage: the old key for Android 5 to 8 (APK Signature Schemes 1 and 2) and the new
           # key, vouched for by the old one, for Android 9 and newer (Scheme 3). Passwords from the environment only.
@@ -135,6 +139,21 @@ jobs:
           fi
           "$BT/apksigner" verify --min-sdk-version 22 --print-certs "$GITHUB_WORKSPACE/the-forge.apk" | grep -E "Signer|SHA-256" | head -6
           ls -la "$GITHUB_WORKSPACE/the-forge.apk"
+          # 678: the APK must hold the page and, beside it, each app the Forge carries whole, as parts.json names them
+          python3 - "$GITHUB_WORKSPACE/the-forge.apk" app/src/main/assets/the_forge_parts/parts.json <<'PY'
+          import hashlib, json, sys, zipfile
+          z = zipfile.ZipFile(sys.argv[1]); lst = json.load(open(sys.argv[2])); names = set(z.namelist()); bad = []
+          for p in lst["parts"]:
+              n = "assets/the_forge_parts/%s.txt" % p["id"]
+              if n in names and hashlib.sha256(z.read(n)).hexdigest() == p["sha256"]:
+                  print("the APK holds %s whole: %d bytes" % (p["id"], p["size"]))
+              else:
+                  bad.append(p["id"])
+          if "assets/the_forge.html" not in names or hashlib.sha256(z.read("assets/the_forge.html")).hexdigest() != lst["quick"]["sha256"]:
+              bad.append("the_forge.html")
+          if bad:
+              print("::error::the APK does not hold these as parts.json names them: " + ", ".join(bad)); sys.exit(1)
+          PY
 
       - name: Forget the signing keys (nothing after this step can read them)
         if: always()
