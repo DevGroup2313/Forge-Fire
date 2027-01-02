@@ -204,7 +204,7 @@ jobs:
       - name: Keep the APK with this run
         uses: actions/upload-artifact@v6
         with:
-          name: the-forge-apk
+          name: the-forge-fire-tablet   # the app's name and the device, as on its other builds (the rule "Every app downloads the same way")
           path: the-forge.apk
           if-no-files-found: error
 
