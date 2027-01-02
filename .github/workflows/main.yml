@@ -124,6 +124,8 @@ jobs:
           # each is made whole there, every piece checked by its length and fingerprint, and the app serves them from its assets
           python3 forge_parts.py whole app/src/main/assets/the_forge_parts
           python3 forge_parts.py check app/src/main/assets/the_forge.html app/src/main/assets/the_forge_parts
+          # 679: The Offline Project, carried whole in assets (her word: "Carry it whole"), every file checked
+          python3 check_op.py app/src/main/assets/the_offline_project
           gradle --no-daemon :app:assembleRelease 2>&1 | tee "$RUNNER_TEMP/build-log.txt"
           # 647: signed again through the lineage: the old key for Android 5 to 8 (APK Signature Schemes 1 and 2) and the new
           # key, vouched for by the old one, for Android 9 and newer (Scheme 3). Passwords from the environment only.
