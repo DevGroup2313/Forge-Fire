@@ -7,7 +7,7 @@ See LICENCE.txt. Every distributed copy carries a build marker.
 THE FORGE ON THE FIRE TABLET
 ============================
 
-Build 680 (9t12), 2027-01-02. Made by The Forge, 2 January 2027.
+Build 681 (9t13), 2027-01-02. Made by The Forge, 2 January 2027.
 
 This package holds everything needed to put The Forge on a Fire tablet
 (or any Android tablet or phone), and to rebuild it yourself later on
